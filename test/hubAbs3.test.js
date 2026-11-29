@@ -106,7 +106,8 @@ test('ABS3 token API: package link, connect, set-up, site status', async (t) => 
     const link = await r.json();
     assert.equal(link.version, '2.6.0');
     assert.match(link.url, /\/api\/hub\/package\?plugin=zhibo882-streaming-table&ticket=/);
-    const zip = await fetch(link.url);
+    // (the link may be on the hub's direct address: this test server is reached on its own)
+    const zip = await fetch(link.url.replace(/^https?:\/\/[^/]+/, base));
     assert.equal(zip.status, 200);
     assert.equal(zip.headers.get('content-type'), 'application/zip');
     assert.ok((await zip.arrayBuffer()).byteLength > 100);

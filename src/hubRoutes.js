@@ -691,6 +691,8 @@ function mountHubRoutes(app, { requireAuth, layout, escapeHtml, getConfig, verif
         removed: Boolean(x.removed),
         home: x.home,
         managedBy: x.managedBy || null,
+        // The ABS3 bridge's version on the site, as the plugin reports it ('' = none / not reported)
+        bridgeVersion: (x.details && x.details.bridgeVersion) || null,
         feed: hub.feedState(x),
         // "2.6.1 ok" / "2.6.1 failed: <reason>" as the site reports its own plugin update ('' = none tried)
         update: x.update || '',
@@ -753,7 +755,9 @@ function mountHubRoutes(app, { requireAuth, layout, escapeHtml, getConfig, verif
     if (!hub.PLUGINS[slug]) return res.status(400).json({ error: `Unknown plugin "${slug}" - one of ${Object.keys(hub.PLUGINS).join(', ')}` });
     try {
       const t = hub.packageTicket(slug);
-      res.json({ ok: true, plugin: slug, version: t.version, expiresAt: t.expiresAt, url: `${baseUrl(req, getConfig)}/api/hub/package?plugin=${encodeURIComponent(slug)}&ticket=${encodeURIComponent(t.ticket)}` });
+      // The hub's own (direct) address when it knows one: the site's WordPress server downloads
+      // this, and a Cloudflare challenge on the public address would fail the install
+      res.json({ ok: true, plugin: slug, version: t.version, expiresAt: t.expiresAt, url: `${hubAddress(req)}/api/hub/package?plugin=${encodeURIComponent(slug)}&ticket=${encodeURIComponent(t.ticket)}` });
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -931,7 +935,20 @@ function mountHubRoutes(app, { requireAuth, layout, escapeHtml, getConfig, verif
   });
 
   // A second source of updates for the ABS3 Theme Bridge plugin (see bridgeMirror.js)
-  mountBridgeMirror(app, (req) => baseUrl(req, getConfig));
+  // The bridge's updater only follows a download on the host that served update.json, so the
+  // mirror points back to the address the request came in on - when that is one of this hub's own
+  // (the public one or the direct one), never a Host header of the caller's choosing.
+  const ownHosts = () => {
+    const pub = getConfig().publicBaseUrl;
+    // the public address, the direct one (HUB_DIRECT_URL / Railway's own domain / the one learned from
+    // requests that came in on it), and Railway's domain
+    return new Set([pub, hub.directBase(pub), hub.getState().directBase, process.env.HUB_DIRECT_URL, process.env.RAILWAY_PUBLIC_DOMAIN].map((u) => hub.cleanHost(u)).filter(Boolean));
+  };
+  mountBridgeMirror(app, (req) => {
+    const host = String(req.get('host') || '').toLowerCase();
+    if (!host || !ownHosts().has(hub.cleanHost(host))) return baseUrl(req, getConfig);
+    return `${(req.get('x-forwarded-proto') || req.protocol).split(',')[0].trim()}://${host}`;
+  });
 
   app.get('/api/hub/package', (req, res) => {
     // Sites come with the network key; a ticket (/api/hub/package-link) is for one plugin, briefly
