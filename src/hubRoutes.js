@@ -258,7 +258,7 @@ function flashBox(escapeHtml, flash) {
   return `<div class="flash ${err ? 'err' : 'ok'}">${escapeHtml(err ? flash.slice(6) : flash)}</div>`;
 }
 
-function renderSites({ layout, escapeHtml }, base, flash, claudeConnections = []) {
+function renderSites({ layout, escapeHtml }, base, flash, claudeConnections = [], enrolTickets = []) {
   const st = hub.getState();
   const s = st.settings;
   const latestOf = (x) => { const r = st.releases[hub.knownPlugin(x.plugin)]; return r && r.version; };
@@ -395,6 +395,37 @@ function renderSites({ layout, escapeHtml }, base, flash, claudeConnections = []
         <button type="submit">Check site</button>
       </form>
       <p class="muted" style="margin:0.6rem 0 0">The hub checks which plugin the site runs; you approve the connection in that site's WordPress and come back connected.</p>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>Enrol many sites with one plugin file</h2><p class="muted">Schedule plugin · no Approve click, no key to copy</p></div>
+      <form method="POST" action="/sites/enrol" style="margin-top:0.75rem">
+        <textarea name="domains" rows="4" style="width:100%" placeholder="The domains, one per line or separated by commas" required aria-label="Domains"></textarea>
+        <div class="row" style="margin-top:0.5rem">
+          <input type="text" name="label" placeholder="Label (optional)" aria-label="Label">
+          <input type="text" name="days" placeholder="Valid for days (7, at most 30)" aria-label="Days" style="max-width:15rem">
+          <input type="text" name="sports" placeholder="Sports for the set-up (optional)" aria-label="Sports">
+        </div>
+        <label class="muted" style="display:block;margin:0.5rem 0"><input type="checkbox" name="setup" value="1" checked> Set each site up when it enrols (homepage table, sport pages, menu, theme)</label>
+        <button type="submit">Make the plugin file</button>
+      </form>
+      <p class="muted" style="margin:0.6rem 0 0">You get the schedule plugin as a zip with a one-time ticket inside, good only for the domains you list. Upload it on each of them: WordPress → Plugins → Add New → Upload (it replaces an installed copy). The site then connects itself, the hub checks it really is that domain, and the set-up runs. Needs the published schedule plugin to be v${hub.ENROL_SINCE} or later.</p>
+      ${
+        enrolTickets.length
+          ? `<table style="margin-top:0.75rem"><tr><th>Ticket</th><th>Enrolled</th><th>Status</th><th></th></tr>${enrolTickets
+              .map((t) => {
+                const done = Object.keys(t.used);
+                const waiting = t.domains.filter((d) => !t.used[d]);
+                return `<tr>
+                  <td>${escapeHtml(t.label || t.id)}<br><span class="muted">${t.id} · ${t.domains.length} domain${t.domains.length === 1 ? '' : 's'}</span></td>
+                  <td>${done.length} of ${t.domains.length}${waiting.length ? `<br><span class="muted">waiting: ${escapeHtml(waiting.slice(0, 6).join(', '))}${waiting.length > 6 ? ` +${waiting.length - 6}` : ''}</span>` : ''}</td>
+                  <td>${t.revoked ? 'revoked' : t.active ? `valid until ${escapeHtml(t.expiresAt.slice(0, 10))}` : 'expired'}</td>
+                  <td>${t.active ? `<form method="POST" action="/sites/enrol/revoke"><input type="hidden" name="id" value="${escapeHtml(t.id)}"><button type="submit" class="secondary">Revoke</button></form>` : ''}</td>
+                </tr>`;
+              })
+              .join('')}</table>`
+          : ''
+      }
     </div>
 
     <div class="card">
@@ -624,7 +655,7 @@ function renderAddSite({ layout, escapeHtml }, domain, probe) {
     </div>`);
 }
 
-function mountHubRoutes(app, { requireAuth, layout, escapeHtml, getConfig }) {
+function mountHubRoutes(app, { requireAuth, layout, escapeHtml, getConfig, verifyEnrol = hubConnect.verifyEnrol }) {
   if (process.env.NODE_ENV !== 'test') {
     hub.startHealthChecks({
       onChange: () => {
@@ -921,8 +952,82 @@ function mountHubRoutes(app, { requireAuth, layout, escapeHtml, getConfig }) {
     res.status(ok ? 200 : 404).json({ ok });
   });
 
+  // ── One-install enrolment (hub.js "Enrolment tickets") ──
+  // The address put in the plugin: this service's own (Cloudflare in front of the public one
+  // challenges WordPress servers), else the public one.
+  const hubAddress = (req) => hub.directBase(baseUrl(req, getConfig)) || baseUrl(req, getConfig);
+
+  // Public: the proof is the ticket. Every refusal gets the same answer; a site that cannot be
+  // verified right now gets another, so its plugin knows to try again later.
+  const enrolSeen = new Map();   // client address -> { since, n, bad }
+  const enrolLimited = (ip, failed) => {
+    const now = Date.now();
+    if (enrolSeen.size > 5000) for (const [k, v] of enrolSeen) if (now - v.since > 3600_000) enrolSeen.delete(k);
+    let e = enrolSeen.get(ip);
+    if (!e || now - e.since > 3600_000) { e = { since: now, n: 0, bad: 0 }; enrolSeen.set(ip, e); }
+    if (failed) { e.bad++; return false; }
+    e.n++;
+    return e.n > 120 || e.bad >= 30;
+  };
+  app.post('/api/hub/enrol', express.json({ limit: '4kb' }), async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const ip = (req.get('x-forwarded-for') || '').split(',')[0].trim() || req.ip || '?';
+    if (enrolLimited(ip)) return res.status(429).json({ ok: false, error: 'too many attempts - try again later' });
+    const b = req.body && typeof req.body === 'object' ? req.body : {};
+    const secret = String(b.ticket || '');
+    const refuse = () => {
+      enrolLimited(ip, true);
+      console.log('[hub] enrol refused');
+      return res.status(403).json({ ok: false, error: 'not accepted' });
+    };
+    const c = hub.checkEnrol(secret, String(b.site || ''));
+    if (c.error || !/^[A-Za-z0-9]{24,64}$/.test(String(b.nonce || ''))) return refuse();
+    if (!(await verifyEnrol(c.host, String(b.nonce)))) {
+      enrolLimited(ip, true);
+      console.log(`[hub] enrol: could not verify ${c.host}`);
+      return res.status(502).json({ ok: false, error: 'could not verify this site - try again later' });
+    }
+    const out = hub.completeEnrol(secret, String(b.site), { home: b.home, version: b.v });
+    if (out.error) return refuse();
+    console.log(`[hub] enrolled ${out.host} (ticket ${c.ticket.id})`);
+    res.json({ ok: true, key: out.key, host: out.host, setup: out.setup });
+  });
+
+  // Scripts (and ABS3): make a ticket for a list of domains, then fetch its zip once
+  //   POST /api/hub/enrol-ticket { domains, label?, days?, setup?: true | { sports, brand }, source? }
+  //     -> { ticket } (the secret: shown only here)
+  //   POST /api/hub/enrol-zip { ticket } -> the plugin zip with the ticket inside
+  app.post('/api/hub/enrol-ticket', express.json({ limit: '64kb' }), tokenOrAdmin, (req, res) => {
+    const b = req.body || {};
+    try {
+      const made = hub.createEnrolTicket({ label: b.label, domains: b.domains, setup: b.setup, source: b.source, days: b.days });
+      res.json({ ok: true, id: made.id, ticket: made.secret, expiresAt: made.expiresAt, domains: made.domains, plugin: made.plugin });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/hub/enrol-zip', express.json({ limit: '4kb' }), tokenOrAdmin, (req, res) => {
+    const secret = String((req.body || {}).ticket || '');
+    const t = hub.enrolTicketFor(secret);
+    if (!t || t.revoked || Date.parse(t.expiresAt) <= Date.now()) return res.status(404).json({ error: 'Unknown, expired or revoked ticket' });
+    try {
+      const zip = hub.enrolZip({ plugin: t.plugin, secret, hub: hubAddress(req) });
+      res.set('Cache-Control', 'no-store').type('application/zip').attachment(`${t.plugin}-enrol-${t.id}.zip`).send(zip);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/hub/enrol-tickets', tokenOrAdmin, (req, res) => res.json({ tickets: hub.listEnrolTickets() }));
+
+  app.post('/api/hub/enrol-ticket/revoke', express.json({ limit: '4kb' }), tokenOrAdmin, (req, res) => {
+    const ok = hub.revokeEnrolTicket((req.body || {}).id);
+    res.status(ok ? 200 : 404).json({ ok });
+  });
+
   // ── Admin ──
-  const siteBack = (res, host, flash) => res.redirect(`/sites/${encodeURIComponent(host)}?flash=${encodeURIComponent(flash)}`);
+  const siteBack =(res, host, flash) => res.redirect(`/sites/${encodeURIComponent(host)}?flash=${encodeURIComponent(flash)}`);
 
   // Before /sites/:host, which would otherwise take "download" for a domain
   app.get('/sites/download', requireAuth('admin'), (req, res) => {
@@ -1042,7 +1147,30 @@ function mountHubRoutes(app, { requireAuth, layout, escapeHtml, getConfig }) {
   });
 
   app.get('/sites', requireAuth('admin'), async (req, res) => {
-    res.send(renderSites({ layout, escapeHtml }, baseUrl(req, getConfig), req.query.flash, await claude.connections()));
+    res.send(renderSites({ layout, escapeHtml }, baseUrl(req, getConfig), req.query.flash, await claude.connections(), hub.listEnrolTickets()));
+  });
+
+  // The form on /sites: a ticket for the listed domains, answered with the plugin zip to upload on each
+  app.post('/sites/enrol', requireAuth('admin'), sameOrigin, (req, res) => {
+    const b = req.body || {};
+    const sports = String(b.sports || '').split(/[,;\n]+/).map((x) => x.trim()).filter(Boolean);
+    let made;
+    try {
+      made = hub.createEnrolTicket({ label: b.label, domains: b.domains, days: b.days, setup: b.setup ? (sports.length ? { sports } : true) : null });
+    } catch (err) {
+      return back(res, `error:${err.message}`);
+    }
+    try {
+      const zip = hub.enrolZip({ plugin: made.plugin, secret: made.secret, hub: hubAddress(req) });
+      res.set('Cache-Control', 'no-store').type('application/zip').attachment(`${made.plugin}-enrol-${made.id}.zip`).send(zip);
+    } catch (err) {
+      hub.revokeEnrolTicket(made.id);
+      back(res, `error:${err.message}`);
+    }
+  });
+
+  app.post('/sites/enrol/revoke', requireAuth('admin'), sameOrigin, (req, res) => {
+    back(res, hub.revokeEnrolTicket(String(req.body.id || '')) ? 'Ticket revoked.' : 'error:No such ticket.');
   });
 
   app.post('/api/hub/destination', requireAuth('admin'), sameOrigin, (req, res) =>

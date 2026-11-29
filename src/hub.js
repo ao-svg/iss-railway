@@ -16,6 +16,7 @@ const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
 const { dataPath } = require('./dataDir');
+const { buildZip } = require('./zip');
 
 const STORE_PATH = dataPath('hub.json');
 const RELEASES_DIR = dataPath('hub-releases');
@@ -183,9 +184,11 @@ function loadStore() {
     // One release per plugin now; the single "release" of earlier versions was the schedule plugin's
     if (s.release && !s.releases[PLUGIN_SLUG]) s.releases[PLUGIN_SLUG] = s.release;
     delete s.release;
+    if (!s.enrol || typeof s.enrol !== 'object') s.enrol = {};
+    if (!s.enrol.tickets || typeof s.enrol.tickets !== 'object') s.enrol.tickets = {};
     return s;
   } catch {
-    return { networkKey: null, settings: { ...DEFAULT_SETTINGS }, overrides: {}, sites: {}, releases: {}, commands: {} };
+    return { networkKey: null, settings: { ...DEFAULT_SETTINGS }, overrides: {}, sites: {}, releases: {}, commands: {}, enrol: { tickets: {} } };
   }
 }
 
@@ -292,6 +295,166 @@ function ticketPlugin(ticket) {
   const expires = parseInt(payload.slice(dot + 1), 10);
   if (!PLUGINS[slug] || !(expires > Date.now())) return null;
   return slug;
+}
+
+// ── Enrolment tickets ────────────────────────────────────────
+// One install instead of a key (or a click) per site. The hub makes a copy of the published
+// schedule plugin with a ticket inside (enrolZip); uploading that zip on any site named on the
+// ticket is all that is needed: the plugin sends the ticket here (POST /api/hub/enrol), the hub
+// checks it, checks the site really is that domain (it asks the site for the nonce the plugin
+// just made - routes: verifyEnrol), and hands the plugin the network key; the site then checks
+// in like any other and gets the ticket's set-up queued. A ticket is for a fixed list of domains,
+// expires (7 days, at most 30), can be revoked, works once per domain, and is stored hashed: the
+// secret exists only inside the zip it was made for.
+const ENROL_DEFAULT_DAYS = 7;
+const ENROL_MAX_DAYS = 30;
+const MAX_ENROL_DOMAINS = 500;
+const MAX_ENROL_TICKETS = 100;
+const ENROL_SINCE = '2.7.0';   // the schedule plugin version that can enrol itself
+
+const ENROL_HOST = /^(?=.{4,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$/;
+
+// A site's domain as a ticket lists it: lower case, no scheme, no www., a real DNS name
+// (no IP address, no local or reserved name), or null
+function enrolHost(value) {
+  const h = cleanHost(value).replace(/^www\./, '');
+  if (!ENROL_HOST.test(h)) return null;
+  if (/\.(local|localhost|internal|test|invalid|example|lan|home|corp)$/.test(h)) return null;
+  if (/^[0-9.]+$/.test(h)) return null;
+  return h;
+}
+
+const enrolHash = (secret) => crypto.createHash('sha256').update(String(secret || '')).digest('hex');
+
+/**
+ * { label?, domains: [..] | "a.com b.com, c.com", plugin?, setup?: true | { brand?, sports?, ... },
+ *   source?, days? } -> { id, secret, expiresAt, domains, plugin }. Throws with a message for the admin.
+ * `setup` is queued for each site once it has enrolled (true = the plugin's defaults).
+ */
+function createEnrolTicket({ label = '', domains = [], plugin = PLUGIN_SLUG, setup = null, source = '', days = ENROL_DEFAULT_DAYS } = {}) {
+  if (plugin !== PLUGIN_SLUG) throw new Error('Only the schedule plugin (zhibo882) can enrol itself so far');
+  const r = store.releases[plugin];
+  if (!r) throw new Error(`Nothing is published for ${PLUGINS[plugin].label} yet`);
+  if (compareVersions(r.version, ENROL_SINCE) < 0) throw new Error(`The published ${PLUGINS[plugin].label} is v${r.version}; one-install enrolment needs v${ENROL_SINCE} or later - publish it first`);
+  const input = Array.isArray(domains) ? domains : String(domains || '').split(/[\s,;]+/);
+  const list = [];
+  for (const d of input) {
+    if (!String(d || '').trim()) continue;
+    const h = enrolHost(d);
+    if (!h) throw new Error(`"${String(d).trim().slice(0, 80)}" is not a valid domain name`);
+    if (!list.includes(h)) list.push(h);
+  }
+  if (!list.length) throw new Error('List the domains this ticket is for');
+  if (list.length > MAX_ENROL_DOMAINS) throw new Error(`More than ${MAX_ENROL_DOMAINS} domains in one ticket`);
+  const tickets = store.enrol.tickets;
+  for (const [id, t] of Object.entries(tickets)) {
+    if (Date.parse(t.expiresAt) < Date.now() - 30 * 86400_000) delete tickets[id];
+  }
+  if (Object.keys(tickets).length >= MAX_ENROL_TICKETS) throw new Error('Too many tickets - revoke some, or wait for old ones to be forgotten');
+  const ttl = Math.min(ENROL_MAX_DAYS, Math.max(1, Math.floor(Number(days)) || ENROL_DEFAULT_DAYS));
+  const secret = `enr_${crypto.randomBytes(24).toString('base64url')}`;
+  const id = crypto.randomBytes(4).toString('hex');
+  const now = Date.now();
+  tickets[id] = {
+    id,
+    label: String(label || '').trim().slice(0, 80),
+    hash: enrolHash(secret),
+    plugin,
+    domains: list,
+    setup: setup ? cleanSetupArgs(setup === true ? {} : setup) : null,
+    source: String(source || '').trim().toLowerCase().slice(0, 20),
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + ttl * 86400_000).toISOString(),
+    revoked: false,
+    used: {},
+  };
+  save();
+  return { id, secret, expiresAt: tickets[id].expiresAt, domains: list, plugin };
+}
+
+const enrolActive = (t) => !t.revoked && Date.parse(t.expiresAt) > Date.now();
+
+// The tickets for the admin pages and the API: never the hash, never the secret
+function listEnrolTickets() {
+  return Object.values(store.enrol.tickets)
+    .map((t) => ({
+      id: t.id, label: t.label, plugin: t.plugin, domains: t.domains, used: { ...t.used }, setup: Boolean(t.setup), source: t.source,
+      createdAt: t.createdAt, expiresAt: t.expiresAt, revoked: t.revoked, active: enrolActive(t),
+    }))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+function revokeEnrolTicket(id) {
+  const t = store.enrol.tickets[String(id || '')];
+  if (!t) return false;
+  t.revoked = true;
+  save();
+  return true;
+}
+
+// The ticket a secret belongs to, whatever it is good for (the zip is built from this), or null.
+// Compared in constant time against every ticket, so the answer takes as long either way.
+function enrolTicketFor(secret) {
+  const want = Buffer.from(enrolHash(secret));
+  let found = null;
+  for (const t of Object.values(store.enrol.tickets)) {
+    const have = Buffer.from(t.hash);
+    if (have.length === want.length && crypto.timingSafeEqual(have, want)) found = t;
+  }
+  return found;
+}
+
+// May this site enrol with this ticket? Changes nothing. { ticket, host } or { error } (one answer
+// for every refusal: unknown, expired, revoked, another domain, already used)
+function checkEnrol(secret, site) {
+  const t = enrolTicketFor(secret);
+  const host = enrolHost(site);
+  if (!t || !host || !enrolActive(t) || !t.domains.includes(host) || t.used[host]) return { error: 'not accepted' };
+  return { ticket: t, host };
+}
+
+/**
+ * The site has been verified: use the ticket up for it, register it, queue the ticket's set-up.
+ * -> { key, host, plugin, setup } or { error }. info: { home?, version? } as the plugin reports.
+ */
+function completeEnrol(secret, site, info = {}) {
+  const c = checkEnrol(secret, site);   // again: a second request, or a revoke, may have come meanwhile
+  if (c.error) return c;
+  const { ticket: t, host } = c;
+  t.used[host] = new Date().toISOString();
+  const home = cleanUrl(info.home);
+  recordCheckin(host, { home: home && enrolHost(home) === host ? home : `https://${host}`, version: String(info.version || '').slice(0, 40), plugin: t.plugin, role: PLUGINS[t.plugin].role });
+  if (t.source) store.sites[host].managedBy = t.source;
+  let setup = false;
+  if (t.setup) {
+    try { queueCommand(host, 'setup', t.setup); setup = true; } catch { /* the site checks in anyway */ }
+  }
+  save();
+  return { key: networkKey(), host, plugin: t.plugin, setup };
+}
+
+const phpQuote = (s) => `'${String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+
+/**
+ * The published plugin zip with enrol-config.php added (the hub's address and the ticket secret).
+ * The plugin deletes the file once the site has enrolled; it does nothing when opened by address.
+ */
+function enrolZip({ plugin = PLUGIN_SLUG, secret, hub: hubUrl }) {
+  const url = cleanUrl(hubUrl);
+  if (!url || !/^https:/.test(url)) throw new Error('The hub needs an https address to put in the plugin');
+  if (!/^enr_[A-Za-z0-9_-]{20,80}$/.test(String(secret || ''))) throw new Error('Not a ticket');
+  const file = releasePath(plugin);
+  if (!file) throw new Error(`Nothing is published for ${PLUGINS[plugin].label} yet`);
+  const zip = readZip(fs.readFileSync(file));
+  const name = `${plugin}/enrol-config.php`;
+  const files = zip.names.filter((n) => n !== name).map((n) => ({ name: n, data: n.endsWith('/') ? Buffer.alloc(0) : zip.read(n) }));
+  files.push({
+    name,
+    data: Buffer.from(
+      `<?php\n// Made by the hub for a batch of sites; the plugin deletes this file once the site has enrolled.\ndefined('ABSPATH') || exit;\nreturn array(\n    'hub'    => ${phpQuote(url)},\n    'ticket' => ${phpQuote(secret)},\n);\n`
+    ),
+  });
+  return buildZip(files);
 }
 
 // ── Commands to sites ────────────────────────────────────────
@@ -875,6 +1038,15 @@ module.exports = {
   packageTicket,
   ticketPlugin,
   TICKET_TTL_MS,
+  ENROL_SINCE,
+  enrolHost,
+  createEnrolTicket,
+  listEnrolTickets,
+  revokeEnrolTicket,
+  enrolTicketFor,
+  checkEnrol,
+  completeEnrol,
+  enrolZip,
   cleanSetupArgs,
   cleanContentArgs,
   aiSettings,

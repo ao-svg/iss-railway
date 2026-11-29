@@ -143,4 +143,24 @@ async function finish(attempt, { user, password, hubBase, networkKey }) {
   return out;
 }
 
-module.exports = { APP_ID, APP_NAME, NAMESPACES, originOf, probeSite, start, take, finish };
+/**
+ * One-install enrolment (hub.js "Enrolment tickets"): does the server that is asking to enrol as
+ * `host` really run that domain's WordPress? The plugin made a nonce just before asking and its
+ * enrol-check route answers {ok:true, host} only for that nonce - so only whoever controls that
+ * domain's WordPress can pass. `host` is a name from the ticket's own list (hub.enrolHost: never
+ * an IP address or a local name), so what is fetched is never chosen by the caller.
+ */
+async function verifyEnrol(host, nonce) {
+  if (!hub.enrolHost(host) || !/^[A-Za-z0-9]{24,64}$/.test(String(nonce || ''))) return false;
+  try {
+    const res = await axios.get(restUrl(`https://${host}`, `/zhibo/v1/enrol-check&nonce=${encodeURIComponent(nonce)}`), {
+      timeout: 15000, maxRedirects: 3, validateStatus: () => true, headers: { Accept: 'application/json' },
+    });
+    const b = res.data;
+    return res.status === 200 && Boolean(b) && b.ok === true && hub.enrolHost(b.host) === hub.enrolHost(host);
+  } catch {
+    return false;
+  }
+}
+
+module.exports = { APP_ID, APP_NAME, NAMESPACES, originOf, probeSite, start, take, finish, verifyEnrol };

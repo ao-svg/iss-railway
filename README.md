@@ -262,6 +262,17 @@ and never removes the table; such a site shows an **ABS3** pill on `/sites`).
 | `POST /api/hub/setup` `{ site, setup }` | Queues the set-up on a connected schedule site and pokes it; answers with the command id to follow on `/api/hub/site/<host>` |
 | `POST /api/hub/update` `{ site?, plugin? }` | Asks outdated sites to install the published plugin now |
 | `PUT /api/hub/release?notes=` (zip body) | Publishes a plugin zip (`npm run hub -- publish`) |
+| `POST /api/hub/enrol-ticket` `{ domains, label?, days?, setup?, source? }` | A one-install enrolment ticket for a list of domains (see below). Answers with the `ticket` secret, shown only here |
+| `POST /api/hub/enrol-zip` `{ ticket }` | The published schedule plugin as a zip with that ticket inside |
+| `GET /api/hub/enrol-tickets`, `POST /api/hub/enrol-ticket/revoke` `{ id }` | Tickets (never their secrets) and how many of their domains have enrolled; revoke one |
+
+#### One-install enrolment (schedule plugin 2.7.0+)
+
+A site normally joins the hub through an Approve click in its WordPress, or a key typed into the plugin. For many sites, the hub can instead hand out the plugin itself with a ticket inside: **WordPress sites → Enrol many sites with one plugin file**, or `POST /api/hub/enrol-ticket` then `POST /api/hub/enrol-zip`. Upload that zip on each listed site (Plugins → Add New → Upload; it replaces an installed copy). The plugin then sends the ticket to the hub, the hub checks that the request really comes from that domain's WordPress (it asks the site for a nonce the plugin made a moment before), hands over the network key, and queues the ticket's set-up (homepage table, sport pages, menu, theme). The site shows on `/sites` within a minute or two.
+
+- A ticket is for a fixed list of domains (at most 500), valid 7 days by default (at most 30), works once per domain, and can be revoked. The hub keeps only its hash; the secret exists only inside the zip.
+- The hub's own (direct) address goes in the plugin, not the public one that Cloudflare challenges WordPress servers on.
+- Every refusal (unknown, expired, revoked, other domain, used) gets the same answer; a client with 30 failures in an hour is stopped. Needs the published schedule plugin to be 2.7.0 or later.
 
 ### Manual channels
 
