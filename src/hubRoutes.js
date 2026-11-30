@@ -777,7 +777,7 @@ function mountHubRoutes(app, { requireAuth, layout, escapeHtml, getConfig, verif
       return res.status(400).json({ error: `${probe.host} doesn't run ${hub.PLUGINS[plugin].label} (its REST namespace isn't there - is the plugin installed and active?)`, plugins: probe.plugins });
     }
     if (!b.user || !b.password) return res.status(400).json({ error: 'user and password (a WordPress Application Password of an administrator) are required' });
-    const out = await hubConnect.finish({ origin: probe.origin, plugin }, { user: b.user, password: b.password, hubBase: baseUrl(req, getConfig), networkKey: hub.networkKey() });
+    const out = await hubConnect.finish({ origin: probe.origin, plugin }, { user: b.user, password: b.password, hubBase: hubAddress(req), networkKey: hub.networkKey() });
     if (!out.ok) return res.status(502).json({ error: `${probe.host} was not connected. ${out.error}`, revoked: out.revoked });
     const host = findSiteHost(out.home, probe.host, probe.host.replace(/^www\./, ''), `www.${probe.host}`) || probe.host;
     const sites = hub.getState().sites;
@@ -1089,7 +1089,7 @@ function mountHubRoutes(app, { requireAuth, layout, escapeHtml, getConfig, verif
     const out = await hubConnect.finish(attempt, {
       user: req.query.user_login,
       password: req.query.password,
-      hubBase: baseUrl(req, getConfig),
+      hubBase: hubAddress(req),
       networkKey: hub.networkKey(),
     });
     const revokeNote = out.revoked ? '' : ` Couldn't delete the “${hubConnect.APP_NAME}” Application Password on the site — remove it under Users → Profile → Application Passwords.`;

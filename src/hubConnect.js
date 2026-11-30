@@ -99,6 +99,7 @@ function wpError(res, what) {
   if (res.status === 401) return `WordPress didn't accept the approval for ${what}${msg}. Some hosts strip the Authorization header — connect by hand instead.`;
   if (res.status === 403) return `The approving WordPress user isn't an administrator${msg}.`;
   if (res.status === 404) return `The plugin on the site is too old for this (no ${what} route) — update it first${msg}.`;
+  if (res.status === 502 && what === 'connect') return `connect failed: HTTP 502${msg} - the plugin answers 502 when the site could not reach the hub (a CDN in front of the site can hide its reason). Check the site's "settings from the hub" note / that the hub address it saved is the direct one.`;
   return `${what} failed: HTTP ${res.status}${msg}`;
 }
 
