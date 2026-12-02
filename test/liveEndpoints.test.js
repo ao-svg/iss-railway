@@ -51,7 +51,8 @@ test('/live.csv and /live.json serve the live export', async (t) => {
   const jsonRes = await fetch(`http://localhost:${port}/live.json`);
   assert.equal(jsonRes.status, 200);
   const jsonBody = await jsonRes.json();
-  assert.deepEqual(jsonBody, fakeRows);
+  // The export also names each row's crests (home / away / competition), null where there is none
+  assert.deepEqual(jsonBody, fakeRows.map((r) => ({ ...r, homeCrest: null, awayCrest: null, leagueCrest: r.league === 'Premier League' ? 'premier-league' : null })));
 });
 
 test('/live.csv 404s when no export has been generated yet', async (t) => {
