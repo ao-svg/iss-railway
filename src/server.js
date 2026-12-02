@@ -1180,6 +1180,9 @@ function createServer({
   app.use(express.urlencoded({ extended: false }));
   // Public like fixtures.json/fixtures.csv — the exports link here.
   app.use('/screenshots', express.static(dataPath('screenshots'), { maxAge: '1m' }));
+  // Team and competition crests: bundled with the app (assets/crests), public and cacheable. The
+  // plugins fetch each one once and serve their own copy.
+  app.use('/crests', express.static(require('./crests').DIR, { maxAge: '7d', index: false }));
 
   // Every source URL currently in play, from BOTH raw (never-enriched)
   // states — /go's allowlist, so it can't be used to redirect somewhere

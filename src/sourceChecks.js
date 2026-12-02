@@ -24,6 +24,7 @@ const path = require('path');
 const { dataPath } = require('./dataDir');
 const axios = require('axios');
 const { GEO_FENCED_HOSTS } = require('./config');
+const crests = require('./crests');
 
 const CACHE_PATH = dataPath('source-checks.json');
 const CHECK_TTL_MS = 12 * 60 * 60 * 1000; // HTML pages — comparatively stable
@@ -981,6 +982,8 @@ async function checkAll(urls, { force = false, onProgress, relayProbe = null, vi
 function enrichRowsWithSourceStatus(rows, getSourceStatus = getStatus, { getScreenshot = () => null, publicBaseUrl = '' } = {}) {
   return rows.map((r) => ({
     ...r,
+    // Crest slugs (home / away / competition) for the sites that show badges - see crests.js
+    ...crests.crestsFor(r),
     channels: (r.channels || []).map((ch) => {
       const sources = ch.sources || [];
       const results = sources.map((url) => getSourceStatus(url) || null);
