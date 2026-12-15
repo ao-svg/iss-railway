@@ -469,6 +469,17 @@ function cleanSetupArgs(args) {
   if (args.theme !== undefined) out.theme = Boolean(args.theme);
   if (args.menu !== undefined) out.menu = Boolean(args.menu);
   if (args.homepage !== undefined) out.homepage = Boolean(args.homepage);
+  // crests (team / league images) and the match structured data, on or off
+  for (const key of ['team_images', 'league_images', 'schema']) {
+    if (args[key] !== undefined) out[key] = args[key] === true || /^(1|true|on|yes)$/i.test(String(args[key]).trim());
+  }
+  // the child theme's look (variant, accent, default_mode, mode_toggle, header, layout, rows, ...): the site checks each value
+  if (args.look && typeof args.look === 'object' && !Array.isArray(args.look)) {
+    out.look = {};
+    for (const [k, v] of Object.entries(args.look).slice(0, 20)) {
+      if (/^[a-z_]{2,20}$/.test(k) && (typeof v === 'string' || typeof v === 'boolean' || typeof v === 'number')) out.look[k] = String(v).trim().slice(0, 40);
+    }
+  }
   if (args.sports !== undefined) {
     out.sports = [...new Set((Array.isArray(args.sports) ? args.sports : [args.sports]).map((x) => String(x).trim()).filter((x) => /^[A-Za-z][A-Za-z /-]{1,40}$/.test(x)))].slice(0, 40);
   }

@@ -95,6 +95,15 @@ test('cleanSetupArgs keeps known fields and plausible sport names only', () => {
   });
 });
 
+test('cleanSetupArgs passes crest/schema flags and the theme look, cleaned', () => {
+  const { cleanSetupArgs } = require('../src/hub');
+  assert.deepEqual(
+    cleanSetupArgs({ team_images: 1, league_images: '0', schema: 'off', look: { layout: ' Rail ', mode_toggle: false, accent: '#d6195f', 'bad key!': 'x', nested: { a: 1 }, list: [1] } }),
+    { team_images: true, league_images: false, schema: false, look: { layout: 'Rail', mode_toggle: 'false', accent: '#d6195f' } }
+  );
+  assert.deepEqual(cleanSetupArgs({ look: ['rail'] }), {});
+});
+
 test('pluginFromZip tells the two plugins apart by folder', () => {
   const { pluginFromZip, PLAYER_SLUG } = require('../src/hub');
   assert.deepEqual(pluginFromZip(pluginZip('2.3.0')), { slug: PLUGIN_SLUG, version: '2.3.0' });

@@ -202,6 +202,10 @@ function describeSetup(a) {
   if (a.menu) parts.push('menu');
   if (a.sports && a.sports.length) parts.push(`${a.sports.length} sport pages`);
   if (a.brand) parts.push(`brand "${a.brand}"`);
+  if (a.team_images !== undefined) parts.push(`team images ${a.team_images ? 'on' : 'off'}`);
+  if (a.league_images !== undefined) parts.push(`league images ${a.league_images ? 'on' : 'off'}`);
+  if (a.schema !== undefined) parts.push(`schema ${a.schema ? 'on' : 'off'}`);
+  if (a.look && Object.keys(a.look).length) parts.push(`look ${Object.entries(a.look).map(([k, v]) => `${k}=${v}`).join(' ')}`);
   return parts.join(', ');
 }
 
